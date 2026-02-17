@@ -88,10 +88,10 @@ use crate::{
         types::{
             BUILT_IN_READER_GROUP, BUILT_IN_READER_WITH_KEY, BUILT_IN_TOPIC, BUILT_IN_WRITER_GROUP,
             BUILT_IN_WRITER_WITH_KEY, CacheChange, ChangeKind, DurabilityKind,
-            ENTITYID_PARTICIPANT, ENTITYID_UNKNOWN, EntityId, Guid, GuidPrefix, ReliabilityKind,
-            TopicKind, USER_DEFINED_READER_GROUP, USER_DEFINED_READER_NO_KEY,
-            USER_DEFINED_READER_WITH_KEY, USER_DEFINED_TOPIC, USER_DEFINED_WRITER_GROUP,
-            USER_DEFINED_WRITER_NO_KEY, USER_DEFINED_WRITER_WITH_KEY,
+            ENTITYID_PARTICIPANT, ENTITYID_UNKNOWN, EntityId, Guid, GuidPrefix, LOCATOR_KIND_SHMEM,
+            Locator, ReliabilityKind, TopicKind, USER_DEFINED_READER_GROUP,
+            USER_DEFINED_READER_NO_KEY, USER_DEFINED_READER_WITH_KEY, USER_DEFINED_TOPIC,
+            USER_DEFINED_WRITER_GROUP, USER_DEFINED_WRITER_NO_KEY, USER_DEFINED_WRITER_WITH_KEY,
         },
     },
     xtypes::{
@@ -120,6 +120,9 @@ use core::{
 };
 use regex::Regex;
 use tracing::info;
+
+#[cfg(feature = "rtps_shm_transport")]
+use crate::rtps_shm_transport::segment_name_from_locator;
 
 const ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER: EntityId =
     EntityId::new([0x00, 0x01, 0x00], BUILT_IN_WRITER_WITH_KEY);
@@ -3906,35 +3909,33 @@ where
         data_writer_handle: InstanceHandle,
         participant_address: MpscSender<DcpsDomainParticipantMail>,
     ) {
-        let default_unicast_locator_list = if let Some(p) = self
+        let remote_guid_prefix = discovered_reader_data.reader_proxy.remote_reader_guid.prefix();
+        let local_guid_prefix =
+            Guid::from(*self.domain_participant.instance_handle.as_ref()).prefix();
+
+        let discovered_participant = self
             .domain_participant
             .discovered_participant_list
             .iter()
-            .find(|p| {
-                p.participant_proxy.guid_prefix
-                    == discovered_reader_data
-                        .reader_proxy
-                        .remote_reader_guid
-                        .prefix()
-            }) {
-            p.participant_proxy.default_unicast_locator_list.clone()
+            .find(|p| p.participant_proxy.guid_prefix == remote_guid_prefix);
+
+        let default_unicast_locator_list = discovered_participant
+            .map(|p| p.participant_proxy.default_unicast_locator_list.clone())
+            .unwrap_or_default();
+        let default_multicast_locator_list = discovered_participant
+            .map(|p| p.participant_proxy.default_multicast_locator_list.clone())
+            .unwrap_or_default();
+
+        // Get SHM locator if same-host (at most one)
+        let shmem_locator: Option<Locator> = if discovered_participant
+            .is_some_and(|p| is_same_host(&local_guid_prefix, &p.participant_proxy.guid_prefix))
+        {
+            default_unicast_locator_list
+                .iter()
+                .find(|l| l.kind() == LOCATOR_KIND_SHMEM)
+                .copied()
         } else {
-            vec![]
-        };
-        let default_multicast_locator_list = if let Some(p) = self
-            .domain_participant
-            .discovered_participant_list
-            .iter()
-            .find(|p| {
-                p.participant_proxy.guid_prefix
-                    == discovered_reader_data
-                        .reader_proxy
-                        .remote_reader_guid
-                        .prefix()
-            }) {
-            p.participant_proxy.default_multicast_locator_list.clone()
-        } else {
-            vec![]
+            None
         };
         let Some(publisher) = self
             .domain_participant
@@ -4014,15 +4015,18 @@ where
                         discovered_reader_data.dds_subscription_data.clone(),
                     );
 
-                    let unicast_locator_list = if discovered_reader_data
+                    let mut unicast_locator_list: Vec<Locator> =
+                        shmem_locator.into_iter().collect();
+                    if discovered_reader_data
                         .reader_proxy
                         .unicast_locator_list
                         .is_empty()
                     {
-                        default_unicast_locator_list
+                        unicast_locator_list.extend(default_unicast_locator_list.iter().copied());
                     } else {
-                        discovered_reader_data.reader_proxy.unicast_locator_list
-                    };
+                        unicast_locator_list
+                            .extend(discovered_reader_data.reader_proxy.unicast_locator_list.iter().copied());
+                    }
                     let multicast_locator_list = if discovered_reader_data
                         .reader_proxy
                         .multicast_locator_list
@@ -4364,35 +4368,33 @@ where
         data_reader_handle: InstanceHandle,
         participant_address: MpscSender<DcpsDomainParticipantMail>,
     ) {
-        let default_unicast_locator_list = if let Some(p) = self
+        let remote_guid_prefix = discovered_writer_data.writer_proxy.remote_writer_guid.prefix();
+        let local_guid_prefix =
+            Guid::from(*self.domain_participant.instance_handle.as_ref()).prefix();
+
+        let discovered_participant = self
             .domain_participant
             .discovered_participant_list
             .iter()
-            .find(|p| {
-                p.participant_proxy.guid_prefix
-                    == discovered_writer_data
-                        .writer_proxy
-                        .remote_writer_guid
-                        .prefix()
-            }) {
-            p.participant_proxy.default_unicast_locator_list.clone()
+            .find(|p| p.participant_proxy.guid_prefix == remote_guid_prefix);
+
+        let default_unicast_locator_list = discovered_participant
+            .map(|p| p.participant_proxy.default_unicast_locator_list.clone())
+            .unwrap_or_default();
+        let default_multicast_locator_list = discovered_participant
+            .map(|p| p.participant_proxy.default_multicast_locator_list.clone())
+            .unwrap_or_default();
+
+        // Get SHM locator if same-host (at most one)
+        let shmem_locator: Option<Locator> = if discovered_participant
+            .is_some_and(|p| is_same_host(&local_guid_prefix, &p.participant_proxy.guid_prefix))
+        {
+            default_unicast_locator_list
+                .iter()
+                .find(|l| l.kind() == LOCATOR_KIND_SHMEM)
+                .copied()
         } else {
-            vec![]
-        };
-        let default_multicast_locator_list = if let Some(p) = self
-            .domain_participant
-            .discovered_participant_list
-            .iter()
-            .find(|p| {
-                p.participant_proxy.guid_prefix
-                    == discovered_writer_data
-                        .writer_proxy
-                        .remote_writer_guid
-                        .prefix()
-            }) {
-            p.participant_proxy.default_multicast_locator_list.clone()
-        } else {
-            vec![]
+            None
         };
         let Some(subscriber) = self
             .domain_participant
@@ -4492,15 +4494,18 @@ where
                     data_reader.add_matched_publication(
                         discovered_writer_data.dds_publication_data.clone(),
                     );
-                    let unicast_locator_list = if discovered_writer_data
+                    let mut unicast_locator_list: Vec<Locator> =
+                        shmem_locator.into_iter().collect();
+                    if discovered_writer_data
                         .writer_proxy
                         .unicast_locator_list
                         .is_empty()
                     {
-                        default_unicast_locator_list
+                        unicast_locator_list.extend(default_unicast_locator_list.iter().copied());
                     } else {
-                        discovered_writer_data.writer_proxy.unicast_locator_list
-                    };
+                        unicast_locator_list
+                            .extend(discovered_writer_data.writer_proxy.unicast_locator_list.iter().copied());
+                    }
                     let multicast_locator_list = if discovered_writer_data
                         .writer_proxy
                         .multicast_locator_list
@@ -5951,6 +5956,46 @@ where
             self.add_matched_topics_detector(&discovered_participant_data);
             self.add_matched_topics_announcer(&discovered_participant_data);
 
+            // Connect to same-host participant's SHM segment for receiving
+            #[cfg(feature = "rtps_shm_transport")]
+            {
+                use crate::transport::types::LOCATOR_KIND_SHMEM;
+
+                let local_guid_prefix =
+                    Guid::from(*self.domain_participant.instance_handle.as_ref()).prefix();
+                let remote_guid_prefix = discovered_participant_data.participant_proxy.guid_prefix;
+
+                if is_same_host(&local_guid_prefix, &remote_guid_prefix) {
+                    if let Some(ref shm_receiver) = self.transport.shm_receiver {
+                        // Filter SHM locators from default_unicast_locator_list
+                        for locator in discovered_participant_data
+                            .participant_proxy
+                            .default_unicast_locator_list
+                            .iter()
+                            .filter(|l| l.kind() == LOCATOR_KIND_SHMEM)
+                        {
+                            if let Some(segment_name) = segment_name_from_locator(
+                                locator,
+                                self.domain_participant.domain_id,
+                            ) {
+                                if let Err(e) = shm_receiver.connect_to_segment(&segment_name) {
+                                    tracing::warn!(
+                                        "Failed to connect to SHM segment {}: {}",
+                                        segment_name,
+                                        e
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        "Connected to SHM segment {} for same-host participant",
+                                        segment_name
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             self.announce_participant(participant_address).await;
 
             self.domain_participant
@@ -5961,6 +6006,46 @@ where
     /// Remove discovered [domain participant](SpdpDiscoveredParticipantData) with the speficied [handle](InstanceHandle).
     #[tracing::instrument(skip(self))]
     async fn remove_discovered_participant(&mut self, handle: InstanceHandle) {
+        // Disconnect from SHM segment before removing the participant
+        #[cfg(feature = "rtps_shm_transport")]
+        {
+            use crate::transport::types::LOCATOR_KIND_SHMEM;
+
+            let local_guid_prefix =
+                Guid::from(*self.domain_participant.instance_handle.as_ref()).prefix();
+
+            if let Some(participant_data) = self
+                .domain_participant
+                .discovered_participant_list
+                .iter()
+                .find(|p| p.dds_participant_data.key.value == handle)
+            {
+                let remote_guid_prefix = participant_data.participant_proxy.guid_prefix;
+                if is_same_host(&local_guid_prefix, &remote_guid_prefix) {
+                    if let Some(ref shm_receiver) = self.transport.shm_receiver {
+                        // Filter SHM locators from default_unicast_locator_list
+                        for locator in participant_data
+                            .participant_proxy
+                            .default_unicast_locator_list
+                            .iter()
+                            .filter(|l| l.kind() == LOCATOR_KIND_SHMEM)
+                        {
+                            if let Some(segment_name) = segment_name_from_locator(
+                                locator,
+                                self.domain_participant.domain_id,
+                            ) {
+                                shm_receiver.disconnect_from_segment(&segment_name);
+                                tracing::debug!(
+                                    "Disconnected from SHM segment {} (participant removed)",
+                                    segment_name
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.domain_participant
             .discovered_participant_list
             .retain(|domain_participant| {
@@ -6635,6 +6720,13 @@ where
             }
         }
     }
+}
+
+/// Checks if two participants are on the same host by comparing the first 4 bytes
+/// of their GuidPrefix (the host_id portion).
+#[inline]
+fn is_same_host(local: &GuidPrefix, remote: &GuidPrefix) -> bool {
+    local[0..4] == remote[0..4]
 }
 
 #[tracing::instrument(skip(type_support))]

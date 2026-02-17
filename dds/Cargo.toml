@@ -47,12 +47,11 @@ opentelemetry_sdk = "0.31.0"
 tracing-opentelemetry = "0.32.0"
 
 [features]
-default = ["rtps_hybrid_transport"]
+default = ["rtps_udp_transport", "rtps_shm_transport"]
 # default = ["dcps", "rtps", "rtps_udp_transport", "std"]
 dcps = ["xtypes", "transport", "dep:md5", "dep:tracing"]
 rtps_udp_transport = ["rtps", "dep:socket2", "dep:network-interface"]
 rtps_shm_transport = ["rtps", "std", "dep:shared_memory", "dep:libc"]
-rtps_hybrid_transport = ["rtps_udp_transport", "rtps_shm_transport"]
 rtps = ["rtps_messages"]
 rtps_messages = ["transport"]
 transport = ["xtypes"]

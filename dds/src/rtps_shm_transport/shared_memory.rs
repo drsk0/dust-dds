@@ -3,15 +3,22 @@
 //! This module provides high-level wrappers around POSIX shared memory
 //! for creating and accessing shared ring buffers.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
 use shared_memory::{Shmem, ShmemConf, ShmemError};
 
 use super::ring_buffer::{RingBufferError, RingBufferHeader, RingBufferReader, RingBufferWriter};
+use crate::dcps::channels::mpsc::MpscSender;
+use crate::std_runtime;
+use crate::transport::interface::ShmReceiverConnector;
+use crate::transport::types::{Locator, LOCATOR_KIND_SHMEM};
 
 /// Default number of slots in the ring buffer.
 pub const DEFAULT_CAPACITY: u32 = 256;
@@ -251,6 +258,137 @@ impl RemoteShmSegment {
     }
 }
 
+/// Extract segment name from an SHM locator.
+pub fn segment_name_from_locator(locator: &Locator, domain_id: i32) -> Option<String> {
+    if locator.kind() != LOCATOR_KIND_SHMEM {
+        return None;
+    }
+
+    let host_id = locator.shmem_host_id();
+    let participant_id = locator.port();
+
+    Some(segment_name(domain_id, host_id, participant_id))
+}
+
+/// Receiver for reading from remote SHM segments.
+///
+/// Connects to publisher segments and reads data from them.
+pub struct ShmSegmentReceiver {
+    /// Remote segments we're connected to (publisher segments).
+    /// Key is the segment name.
+    remote_segments: Arc<Mutex<BTreeMap<String, RemoteShmSegment>>>,
+}
+
+impl ShmSegmentReceiver {
+    /// Create a new SHM segment receiver.
+    pub fn new() -> Self {
+        Self {
+            remote_segments: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Connect to a remote publisher's segment for receiving.
+    pub fn connect_to_remote(&self, segment_name: &str) -> Result<(), ShmError> {
+        let segment = RemoteShmSegment::open(segment_name)?;
+        let mut remotes = self.remote_segments.lock().unwrap();
+        remotes.insert(segment_name.to_string(), segment);
+        Ok(())
+    }
+
+    /// Disconnect from a remote segment.
+    pub fn disconnect_from_remote(&self, segment_name: &str) {
+        let mut remotes = self.remote_segments.lock().unwrap();
+        remotes.remove(segment_name);
+    }
+
+    /// Check if we're connected to a remote segment.
+    pub fn is_connected(&self, segment_name: &str) -> bool {
+        let remotes = self.remote_segments.lock().unwrap();
+        remotes.contains_key(segment_name)
+    }
+}
+
+impl Default for ShmSegmentReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for ShmSegmentReceiver {
+    fn clone(&self) -> Self {
+        Self {
+            remote_segments: Arc::clone(&self.remote_segments),
+        }
+    }
+}
+
+impl ShmReceiverConnector for ShmSegmentReceiver {
+    fn connect_to_segment(&self, segment_name: &str) -> Result<(), String> {
+        self.connect_to_remote(segment_name)
+            .map_err(|e| format!("{:?}", e))
+    }
+
+    fn disconnect_from_segment(&self, segment_name: &str) {
+        self.disconnect_from_remote(segment_name);
+    }
+
+    fn is_connected(&self, segment_name: &str) -> bool {
+        ShmSegmentReceiver::is_connected(self, segment_name)
+    }
+}
+
+/// Receiver loop that polls remote segments for data.
+/// Exits when the sender channel is closed.
+pub fn shm_receiver_loop(
+    receiver: ShmSegmentReceiver,
+    sender: MpscSender<Arc<[u8]>>,
+) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+    loop {
+        let mut messages = Vec::new();
+        let mut dead_segments = Vec::new();
+
+        {
+            let mut remotes = receiver.remote_segments.lock().unwrap();
+
+            for (name, segment) in remotes.iter() {
+                // Check if owner (publisher) is still alive
+                if !segment.is_owner_alive() {
+                    dead_segments.push(name.clone());
+                    continue;
+                }
+
+                // Create a reader for this poll
+                if let Ok(reader) = segment.reader() {
+                    // Read all available messages
+                    while let Ok(data) = reader.try_read() {
+                        messages.push(data);
+                    }
+                    // Reader drops here, unregistering
+                }
+            }
+
+            // Remove dead segments (publisher died)
+            for name in dead_segments {
+                remotes.remove(&name);
+            }
+        }
+
+        // Send all received messages to the DDS layer
+        for data in messages {
+            let arc_data: Arc<[u8]> = Arc::from(data.into_boxed_slice());
+            if std_runtime::executor::block_on(sender.send(arc_data)).is_err() {
+                return; // Channel closed, exit
+            }
+        }
+
+        // Sleep a bit before next poll
+        // TODO: Use futex wait on the notify field for better latency
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +414,21 @@ mod tests {
 
         let writer = segment.writer().expect("Failed to get writer");
         writer.try_write(b"Hello, SHM!").expect("Write failed");
+    }
+
+    #[test]
+    fn test_segment_name_from_locator() {
+        let host_id = [0x12, 0x34, 0x56, 0x78];
+        let participant_id = 42;
+        let domain_id = 0;
+
+        let name = segment_name(domain_id, host_id, participant_id);
+        let hash = segment_name_hash(&name);
+
+        let locator = Locator::new_shmem(participant_id, host_id, hash);
+        let recovered_name = segment_name_from_locator(&locator, domain_id);
+
+        assert_eq!(recovered_name, Some(name));
     }
 
     // Note: Cross-process tests require separate test binaries

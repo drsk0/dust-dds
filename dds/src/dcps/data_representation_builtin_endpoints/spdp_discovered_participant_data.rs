@@ -144,7 +144,8 @@ impl dust_dds::infrastructure::type_support::TypeSupport for SpdpDiscoveredParti
                 self.builder
                     .add_member(dust_dds::xtypes::dynamic_type::MemberDescriptor {
                         name: alloc::string::String::from(name),
-                        id: id as u32,
+                        // Cast via u16 to avoid sign extension for vendor-specific PIDs (>= 0x8000)
+                        id: (id as u16) as u32,
                         r#type: T::get_dynamic_type(),
                         default_value: None,
                         index: self.index,
@@ -164,7 +165,7 @@ impl dust_dds::infrastructure::type_support::TypeSupport for SpdpDiscoveredParti
                 self.builder
                     .add_member(dust_dds::xtypes::dynamic_type::MemberDescriptor {
                         name: alloc::string::String::from(name),
-                        id: id as u32,
+                        id: (id as u16) as u32,
                         r#type: T::get_dynamic_type(),
                         default_value: None,
                         index: self.index,
@@ -189,7 +190,7 @@ impl dust_dds::infrastructure::type_support::TypeSupport for SpdpDiscoveredParti
                 self.builder
                     .add_member(dust_dds::xtypes::dynamic_type::MemberDescriptor {
                         name: alloc::string::String::from(name),
-                        id: id as u32,
+                        id: (id as u16) as u32,
                         r#type: T::get_dynamic_type(),
                         default_value: Some(default.into_storage()),
                         index: self.index,

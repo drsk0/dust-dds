@@ -3,7 +3,7 @@ use crate::{
     std_runtime::{self},
     transport::{
         interface::{RtpsTransportParticipant, TransportParticipantFactory, WriteMessage},
-        types::LOCATOR_KIND_UDP_V6,
+        types::{LOCATOR_KIND_SHMEM, LOCATOR_KIND_UDP_V6},
     },
 };
 use core::{
@@ -19,6 +19,11 @@ use std::{
     sync::Arc,
 };
 use tracing::info;
+
+#[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+use crate::rtps_shm_transport::OwnedShmSegment;
+#[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+use std::sync::Mutex;
 
 const MAX_DATAGRAM_SIZE: usize = 65507;
 
@@ -80,10 +85,36 @@ fn get_multicast_socket(
     Ok(socket.into())
 }
 
+/// Configuration for shared memory transport.
+#[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+#[derive(Clone)]
+pub struct ShmConfig {
+    /// Host ID for same-host detection.
+    pub host_id: [u8; 4],
+    /// Ring buffer capacity (number of slots).
+    pub capacity: u32,
+    /// Maximum message size per slot.
+    pub slot_size: u32,
+}
+
+#[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+impl Default for ShmConfig {
+    fn default() -> Self {
+        use crate::rtps_shm_transport::{DEFAULT_CAPACITY, DEFAULT_SLOT_SIZE};
+        Self {
+            host_id: [0; 4],
+            capacity: DEFAULT_CAPACITY,
+            slot_size: DEFAULT_SLOT_SIZE,
+        }
+    }
+}
+
 pub struct RtpsUdpTransportParticipantFactoryBuilder {
     interface_name: Option<String>,
     fragment_size: usize,
     udp_receive_buffer_size: Option<usize>,
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    shm_config: Option<ShmConfig>,
 }
 
 impl Default for RtpsUdpTransportParticipantFactoryBuilder {
@@ -99,6 +130,8 @@ impl RtpsUdpTransportParticipantFactoryBuilder {
             interface_name: None,
             fragment_size: 1344,
             udp_receive_buffer_size: None,
+            #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+            shm_config: None,
         }
     }
 
@@ -120,6 +153,13 @@ impl RtpsUdpTransportParticipantFactoryBuilder {
         self
     }
 
+    /// Enable shared memory transport with the given configuration.
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    pub fn shm_config(mut self, config: ShmConfig) -> Self {
+        self.shm_config = Some(config);
+        self
+    }
+
     /// Build a new participant factory
     pub fn build(self) -> Result<RtpsUdpTransportParticipantFactory, String> {
         let fragment_size_range = 8..=65000;
@@ -132,6 +172,10 @@ impl RtpsUdpTransportParticipantFactoryBuilder {
                 interface_name: self.interface_name,
                 fragment_size: self.fragment_size,
                 udp_receive_buffer_size: self.udp_receive_buffer_size,
+                #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+                shm_config: self.shm_config,
+                #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+                participant_counter: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -141,6 +185,10 @@ pub struct RtpsUdpTransportParticipantFactory {
     interface_name: Option<String>,
     fragment_size: usize,
     udp_receive_buffer_size: Option<usize>,
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    shm_config: Option<ShmConfig>,
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    participant_counter: std::sync::atomic::AtomicU32,
 }
 
 impl Default for RtpsUdpTransportParticipantFactory {
@@ -222,75 +270,146 @@ impl TransportParticipantFactory for RtpsUdpTransportParticipantFactory {
             .unwrap(),
         );
 
-        let message_writer =
-            MessageWriter::new(default_unicast_socket.try_clone().expect("Socket cloning"));
+        // Create message writer and optionally set up SHM
+        #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+        let (message_writer, default_unicast_locator_list, shm_receiver) = {
+            use crate::rtps_shm_transport::{
+                segment_name, segment_name_hash, OwnedShmSegment, ShmSegmentReceiver,
+                shm_receiver_loop,
+            };
+            use std::sync::atomic::Ordering;
 
-        let global_participant = RtpsTransportParticipant {
+            if let Some(ref shm_config) = self.shm_config {
+                let participant_id = self.participant_counter.fetch_add(1, Ordering::Relaxed);
+                let name = segment_name(domain_id, shm_config.host_id, participant_id);
+                let name_hash = segment_name_hash(&name);
+
+                let segment = OwnedShmSegment::create(&name, shm_config.capacity, shm_config.slot_size)
+                    .expect("Failed to create SHM segment");
+
+                let shm_locator = Locator::new_shmem(participant_id, shm_config.host_id, name_hash);
+
+                let mut locators = vec![shm_locator];
+                locators.extend(default_unicast_locator_list);
+
+                let receiver = ShmSegmentReceiver::new();
+                let receiver_clone = receiver.clone();
+                let data_channel_sender_shm = data_channel_sender.clone();
+
+                std::thread::Builder::new()
+                    .name("ShmReceiverThread".to_string())
+                    .spawn(move || {
+                        shm_receiver_loop(receiver_clone, data_channel_sender_shm);
+                    })
+                    .expect("Failed to spawn SHM receiver thread");
+
+                (
+                    MessageWriter::with_shm_segment(
+                        default_unicast_socket.try_clone().expect("Socket cloning"),
+                        segment,
+                    ),
+                    locators,
+                    Some(Box::new(receiver) as Box<dyn crate::transport::interface::ShmReceiverConnector>),
+                )
+            } else {
+                (
+                    MessageWriter::new(default_unicast_socket.try_clone().expect("Socket cloning")),
+                    default_unicast_locator_list,
+                    None,
+                )
+            }
+        };
+
+        #[cfg(not(all(feature = "rtps_shm_transport", target_os = "linux")))]
+        let (message_writer, shm_receiver) = (
+            MessageWriter::new(default_unicast_socket.try_clone().expect("Socket cloning")),
+            None,
+        );
+
+        let data_channel_sender_clone = data_channel_sender.clone();
+        std::thread::Builder::new()
+            .name("MetatrafficMulticastReceiver".to_string())
+            .spawn(move || {
+                let mut buf = [0; MAX_DATAGRAM_SIZE];
+                loop {
+                    match metatraffic_multicast_socket.recv(&mut buf) {
+                        Ok(size) if size > 0 => {
+                            if std_runtime::executor::block_on(
+                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
+                            )
+                            .is_err()
+                            {
+                                break; // Channel closed
+                            }
+                        }
+                        Ok(_) => {} // Empty packet or timeout
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break, // Other errors, exit
+                    }
+                }
+            })
+            .expect("failed to spawn thread");
+
+        let data_channel_sender_clone = data_channel_sender.clone();
+        std::thread::Builder::new()
+            .name("MetatrafficUnicastReceiver".to_string())
+            .spawn(move || {
+                let mut buf = [0; MAX_DATAGRAM_SIZE];
+                loop {
+                    match metatraffic_unicast_socket.recv(&mut buf) {
+                        Ok(size) if size > 0 => {
+                            if std_runtime::executor::block_on(
+                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
+                            )
+                            .is_err()
+                            {
+                                break; // Channel closed
+                            }
+                        }
+                        Ok(_) => {} // Empty packet or timeout
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break, // Other errors, exit
+                    }
+                }
+            })
+            .expect("failed to spawn thread");
+
+        let data_channel_sender_clone = data_channel_sender.clone();
+        std::thread::Builder::new()
+            .name("DefaultUnicastReceiver".to_string())
+            .spawn(move || {
+                let mut buf = [0; MAX_DATAGRAM_SIZE];
+                loop {
+                    match default_unicast_socket.recv(&mut buf) {
+                        Ok(size) if size > 0 => {
+                            if std_runtime::executor::block_on(
+                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
+                            )
+                            .is_err()
+                            {
+                                break; // Channel closed
+                            }
+                        }
+                        Ok(_) => {} // Empty packet or timeout
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break, // Other errors, exit
+                    }
+                }
+            })
+            .expect("failed to spawn thread");
+
+        RtpsTransportParticipant {
             message_writer: Box::new(message_writer.clone()),
             default_unicast_locator_list,
             metatraffic_unicast_locator_list,
             metatraffic_multicast_locator_list,
             default_multicast_locator_list: Vec::new(),
             fragment_size: self.fragment_size,
-            shm_receiver: None,
-        };
-
-        let data_channel_sender_clone = data_channel_sender.clone();
-
-        std::thread::Builder::new()
-            .name("SomethingOnMetatrafficMulticastSocket".to_string())
-            .spawn(move || {
-                let mut buf = [0; MAX_DATAGRAM_SIZE];
-                loop {
-                    if let Ok(size) = metatraffic_multicast_socket.recv(&mut buf) {
-                        if size > 0 {
-                            std_runtime::executor::block_on(
-                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
-                            )
-                            .expect("chanel_message sender alive");
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn thread");
-
-        let data_channel_sender_clone = data_channel_sender.clone();
-        std::thread::Builder::new()
-            .name("SomethingOnMetatrafficUnicastSocket".to_string())
-            .spawn(move || {
-                let mut buf = [0; MAX_DATAGRAM_SIZE];
-                loop {
-                    if let Ok(size) = metatraffic_unicast_socket.recv(&mut buf) {
-                        if size > 0 {
-                            std_runtime::executor::block_on(
-                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
-                            )
-                            .expect("chanel_message sender alive")
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn thread");
-
-        let data_channel_sender_clone = data_channel_sender.clone();
-        std::thread::Builder::new()
-            .name("SomethingOnDefaultUnicastSocket".to_string())
-            .spawn(move || {
-                let mut buf = [0; MAX_DATAGRAM_SIZE];
-                loop {
-                    if let Ok(size) = default_unicast_socket.recv(&mut buf) {
-                        if size > 0 {
-                            std_runtime::executor::block_on(
-                                data_channel_sender_clone.send(Arc::from(&buf[..size])),
-                            )
-                            .expect("chanel_message sender alive");
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn thread");
-
-        global_participant
+            shm_receiver,
+        }
     }
 }
 
@@ -369,19 +488,35 @@ impl UdpLocator {
 
 struct MessageWriter {
     socket: UdpSocket,
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    owned_segment: Option<Arc<Mutex<OwnedShmSegment>>>,
 }
 
 impl Clone for MessageWriter {
     fn clone(&self) -> Self {
         Self {
             socket: self.socket.try_clone().expect("Socket cloning"),
+            #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+            owned_segment: self.owned_segment.clone(),
         }
     }
 }
 
 impl MessageWriter {
     fn new(socket: UdpSocket) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+            owned_segment: None,
+        }
+    }
+
+    #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+    fn with_shm_segment(socket: UdpSocket, segment: OwnedShmSegment) -> Self {
+        Self {
+            socket,
+            owned_segment: Some(Arc::new(Mutex::new(segment))),
+        }
     }
 }
 impl WriteMessage for MessageWriter {
@@ -391,30 +526,42 @@ impl WriteMessage for MessageWriter {
         locator_list: &[Locator],
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         for &destination_locator in locator_list {
-            if UdpLocator(destination_locator).is_multicast() {
-                let socket2: socket2::Socket = self.socket.try_clone().unwrap().into();
-                let interface_addresses = NetworkInterface::show();
-                let interface_addresses: Vec<_> = interface_addresses
-                    .expect("Could not scan interfaces")
-                    .into_iter()
-                    .flat_map(|i| {
-                        i.addr.into_iter().filter_map(|a| match a {
-                            Addr::V4(v4) => Some(v4.ip),
-                            _ => None,
-                        })
-                    })
-                    .collect();
-                for address in interface_addresses {
-                    if socket2.set_multicast_if_v4(&address).is_ok() {
-                        self.socket
-                            .send_to(datagram, UdpLocator(destination_locator))
-                            .ok();
+            match destination_locator.kind() {
+                #[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+                LOCATOR_KIND_SHMEM => {
+                    if let Some(ref segment) = self.owned_segment {
+                        let segment = segment.lock().unwrap();
+                        if let Ok(writer) = segment.writer() {
+                            let _ = writer.try_write(datagram);
+                        }
                     }
                 }
-            } else {
-                self.socket
-                    .send_to(datagram, UdpLocator(destination_locator))
-                    .ok();
+                _ if UdpLocator(destination_locator).is_multicast() => {
+                    let socket2: socket2::Socket = self.socket.try_clone().unwrap().into();
+                    let interface_addresses = NetworkInterface::show();
+                    let interface_addresses: Vec<_> = interface_addresses
+                        .expect("Could not scan interfaces")
+                        .into_iter()
+                        .flat_map(|i| {
+                            i.addr.into_iter().filter_map(|a| match a {
+                                Addr::V4(v4) => Some(v4.ip),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    for address in interface_addresses {
+                        if socket2.set_multicast_if_v4(&address).is_ok() {
+                            self.socket
+                                .send_to(datagram, UdpLocator(destination_locator))
+                                .ok();
+                        }
+                    }
+                }
+                _ => {
+                    self.socket
+                        .send_to(datagram, UdpLocator(destination_locator))
+                        .ok();
+                }
             }
         }
         Box::pin(async {})
