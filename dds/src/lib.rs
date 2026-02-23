@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+// Note: Changed from forbid to deny to allow unsafe in rtps_shm_transport module
+#![deny(unsafe_code)]
 #![forbid(missing_docs)]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![doc = include_str!("../README.md")]
@@ -33,6 +34,12 @@ pub mod rtps_messages;
 #[cfg(feature = "rtps_udp_transport")]
 #[doc(hidden)]
 pub mod rtps_udp_transport;
+
+#[cfg(all(feature = "rtps_shm_transport", target_os = "linux"))]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+/// Contains the shared memory transport implementation (Linux only).
+pub mod rtps_shm_transport;
 
 #[cfg(feature = "transport")]
 #[doc(hidden)]

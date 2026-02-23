@@ -235,6 +235,7 @@ pub const LOCATOR_KIND_INVALID: Long = -1;
 pub const LOCATOR_KIND_RESERVED: Long = 0;
 pub const LOCATOR_KIND_UDP_V4: Long = 1;
 pub const LOCATOR_KIND_UDP_V6: Long = 2;
+pub const LOCATOR_KIND_SHMEM: Long = 0x01000000; // Vendor-specific shared memory transport
 pub const LOCATOR_PORT_INVALID: UnsignedLong = 0;
 pub const LOCATOR_ADDRESS_INVALID: [Octet; 16] = [0; 16];
 
@@ -253,6 +254,31 @@ impl Locator {
             address,
         }
     }
+
+    /// Create a shared memory locator.
+    ///
+    /// # Arguments
+    /// * `segment_id` - Unique identifier for the SHM segment (e.g., PID or counter)
+    /// * `host_id` - 4-byte host identifier for same-host detection
+    /// * `segment_name_hash` - 8-byte hash of the segment name
+    pub const fn new_shmem(segment_id: UnsignedLong, host_id: [Octet; 4], segment_name_hash: [Octet; 8]) -> Self {
+        Self {
+            kind: LOCATOR_KIND_SHMEM,
+            port: segment_id,
+            address: [
+                host_id[0], host_id[1], host_id[2], host_id[3],
+                segment_name_hash[0], segment_name_hash[1], segment_name_hash[2], segment_name_hash[3],
+                segment_name_hash[4], segment_name_hash[5], segment_name_hash[6], segment_name_hash[7],
+                0, 0, 0, 0,
+            ],
+        }
+    }
+
+    /// Extract host_id from a shared memory locator (bytes 0..4 of address)
+    pub const fn shmem_host_id(&self) -> [Octet; 4] {
+        [self.address[0], self.address[1], self.address[2], self.address[3]]
+    }
+
     pub const fn kind(&self) -> Long {
         self.kind
     }

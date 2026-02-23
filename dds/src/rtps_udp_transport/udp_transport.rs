@@ -232,6 +232,7 @@ impl TransportParticipantFactory for RtpsUdpTransportParticipantFactory {
             metatraffic_multicast_locator_list,
             default_multicast_locator_list: Vec::new(),
             fragment_size: self.fragment_size,
+            shm_receiver: None,
         };
 
         let data_channel_sender_clone = data_channel_sender.clone();
