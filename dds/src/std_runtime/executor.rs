@@ -95,7 +95,7 @@ impl Wake for Task {
 
     fn wake_by_ref(self: &Arc<Self>) {
         if !self.is_finished() {
-            self.task_sender.send(self.clone()).unwrap();
+            let _ = self.task_sender.send(self.clone());
             self.thread_handle.unpark();
         }
     }
@@ -105,6 +105,7 @@ impl Wake for Task {
 pub struct ExecutorHandle {
     task_sender: Sender<Arc<Task>>,
     thread_handle: Thread,
+    all_tasks: Arc<Mutex<Vec<Arc<Task>>>>,
 }
 
 impl ExecutorHandle {
@@ -116,6 +117,8 @@ impl ExecutorHandle {
             thread_handle: self.thread_handle.clone(),
             finished: AtomicBool::new(false),
         });
+        // Register task for cleanup on shutdown
+        self.all_tasks.lock().unwrap().push(task.clone());
         self.task_sender
             .send(task.clone())
             .expect("Should never fail to send");
@@ -131,7 +134,10 @@ impl Spawner for ExecutorHandle {
 
 pub struct Executor {
     task_sender: Sender<Arc<Task>>,
-    executor_thread_handle: JoinHandle<()>,
+    executor_thread_handle: Option<JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+    /// Registry of all spawned tasks, used to break reference cycles on shutdown.
+    all_tasks: Arc<Mutex<Vec<Arc<Task>>>>,
 }
 
 impl Default for Executor {
@@ -143,10 +149,16 @@ impl Default for Executor {
 impl Executor {
     pub fn new() -> Self {
         let (task_sender, task_receiver) = channel::<Arc<Task>>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+        let all_tasks = Arc::new(Mutex::new(Vec::new()));
         let executor_thread_handle = std::thread::Builder::new()
             .name("Dust DDS Executor".to_string())
             .spawn(move || {
                 loop {
+                    if shutdown_clone.load(atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     match task_receiver.try_recv() {
                         Ok(task) => {
                             if !task.is_finished() {
@@ -172,14 +184,47 @@ impl Executor {
 
         Self {
             task_sender,
-            executor_thread_handle,
+            executor_thread_handle: Some(executor_thread_handle),
+            shutdown,
+            all_tasks,
         }
     }
 
     pub fn handle(&self) -> ExecutorHandle {
         ExecutorHandle {
             task_sender: self.task_sender.clone(),
-            thread_handle: self.executor_thread_handle.thread().clone(),
+            thread_handle: self
+                .executor_thread_handle
+                .as_ref()
+                .expect("Executor thread not running")
+                .thread()
+                .clone(),
+            all_tasks: Arc::clone(&self.all_tasks),
+        }
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        // Signal shutdown
+        self.shutdown.store(true, atomic::Ordering::Relaxed);
+
+        // Clear all task futures to break reference cycles.
+        // Tasks hold wakers that reference themselves, creating cycles.
+        // By replacing futures with empty ones, we drop the wakers.
+        let tasks = self.all_tasks.lock().unwrap();
+        for task in tasks.iter() {
+            task.finished.store(true, atomic::Ordering::Relaxed);
+            if let Ok(mut future) = task.future.try_lock() {
+                *future = Box::pin(async {});
+            }
+        }
+        drop(tasks);
+
+        // Now join the thread
+        if let Some(handle) = self.executor_thread_handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
         }
     }
 }
